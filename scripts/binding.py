@@ -144,6 +144,30 @@ def _md_cell(v) -> str:
     return s.replace("|", "\\|").replace("\n", " ").strip() or "—"
 
 
+def _test_cell(r: dict) -> str:
+    """轮次的测试证据列：有证据显示证据，显式豁免显示豁免标记，否则占位。"""
+    t = (r.get("tests") or "").strip()
+    if t:
+        return t
+    if r.get("testWaived"):
+        return "（豁免）"
+    if r.get("regressionWaived"):
+        return "（豁免）"
+    return "—"
+
+
+def _module_cell(r: dict) -> str:
+    """轮次的覆盖模块列。"""
+    mods = r.get("modules") or []
+    if isinstance(mods, str):
+        mods = [m.strip() for m in mods.split(",") if m.strip()]
+    if mods:
+        return ", ".join(mods)
+    if r.get("moduleWaived"):
+        return "（豁免）"
+    return "—"
+
+
 def render_package_card(rec: dict) -> str:
     """渲染单包任务卡（Markdown）。"""
     rounds = rec.get("rounds", [])
@@ -174,13 +198,15 @@ def render_package_card(rec: dict) -> str:
         "",
     ]
     if rounds:
-        lines.append("| 轮次 | 角色 | 时间 | 提交 SHA | 结果 | 门禁 | 说明 |")
-        lines.append("| --- | --- | --- | --- | --- | --- | --- |")
+        lines.append("| 轮次 | 角色 | 时间 | 提交 SHA | 结果 | 测试证据 | 覆盖模块 | 门禁 | 说明 |")
+        lines.append("| --- | --- | --- | --- | --- | --- | --- | --- | --- |")
         for r in rounds:
+            role = r.get("role", "")
             lines.append(
-                f"| {_md_cell(r.get('no'))} | {_md_cell(r.get('role'))} | "
+                f"| {_md_cell(r.get('no'))} | {_md_cell(role)} | "
                 f"{_md_cell(r.get('at'))} | {_md_cell(r.get('sha'))} | "
-                f"{_md_cell(r.get('result'))} | {_md_cell(r.get('gates'))} | "
+                f"{_md_cell(r.get('result'))} | {_md_cell(_test_cell(r))} | "
+                f"{_md_cell(_module_cell(r))} | {_md_cell(r.get('gates'))} | "
                 f"{_md_cell(r.get('note'))} |"
             )
     else:
@@ -598,13 +624,33 @@ def cmd_handoff(args) -> dict:
                 "这是本 skill 的核心约束，不可绕过")
 
         sha = _require_sha(args.sha)
+        dtest = (args.tests or "").strip()
+        if not dtest and not args.allow_no_test:
+            raise BindingError(
+                "开发交棒必须登记单元测试结果（--tests）。\n"
+                "例如：--tests \"unit 42/42 pass｜tsc 0\"\n"
+                "确无测试可跑（纯文档/纯配置改动）时加 --allow-no-test 并说明原因，"
+                "该豁免会记入台账审计。")
+        # 幂等：不传 --no 时按"本次是否已交棒"推断轮次，显式 --no 才逐字比对。
+        # 若末轮已是 dev 且状态仍为 DEV_DONE，说明同一交棒被重复提交，
+        # 应落到幂等分支而不是自动递增出一个新轮次号。
+        if args.no:
+            want_no = str(args.no)
+        else:
+            dev_rounds = [r for r in rec.get("rounds", []) if r.get("role") == "dev"]
+            if dev_rounds and rec["status"] == "DEV_DONE":
+                want_no = str(dev_rounds[-1].get("no", ""))
+            else:
+                want_no = next_round_no(rec, "dev")
         entry = {
             "role": "dev",
-            "no": args.no or next_round_no(rec, "dev"),
+            "no": want_no,
             "at": now_iso(),
             "sha": sha,
             "tree": args.tree or "",
             "gates": args.gates or "",
+            "tests": dtest,
+            "testWaived": bool(args.allow_no_test and not dtest),
             "result": "DEV_DONE",
             "note": args.note or "",
         }
@@ -740,6 +786,20 @@ def cmd_verdict(args) -> dict:
             raise BindingError(f"包 {args.id} 当前状态「{rec['status']}」，不在验收中")
 
         passed = args.result.upper() == "PASS"
+        modules = [m.strip() for m in (args.modules or "").split(",") if m.strip()]
+        # 验收覆盖度：PASS 时必须说明测了哪些受影响模块
+        if passed and not modules and not args.allow_no_module:
+            raise BindingError(
+                "验收 PASS 必须登记受影响模块的覆盖情况（--modules）。\n"
+                "例如：--modules \"order,pricing,api-contract\"\n"
+                "验收要尽量覆盖全部受影响模块，不只跑原有用例。\n"
+                "确无下游影响时加 --allow-no-module 并说明理由，该豁免会记入台账。")
+        atest = (args.tests or "").strip()
+        if passed and not atest and not args.allow_no_test:
+            raise BindingError(
+                "验收 PASS 必须登记实际执行的测试证据（--tests）。\n"
+                "例如：--tests \"affected 38/38 pass｜regression 156/156\"\n"
+                "确无测试可跑时加 --allow-no-test 并说明原因。")
         entry = {
             "role": "acc",
             "no": args.no or next_round_no(rec, "acc"),
@@ -747,6 +807,10 @@ def cmd_verdict(args) -> dict:
             "sha": args.sha or "",
             "tree": args.tree or "",
             "gates": args.gates or "",
+            "tests": atest,
+            "modules": modules,
+            "testWaived": bool(passed and args.allow_no_test and not atest),
+            "moduleWaived": bool(passed and args.allow_no_module and not modules),
             "result": "PASS" if passed else "FAIL",
             "note": args.note or "",
         }
@@ -779,6 +843,14 @@ def cmd_integrate(args) -> dict:
             raise BindingError(
                 f"包 {args.id} 当前状态「{rec['status']}」，仅 ACCEPTED 状态可进入正式集成")
 
+        # 集成回归：合入基线前必须跑全量回归，防止单包通过但整体破坏
+        regression = (args.regression or "").strip()
+        if not regression and not args.allow_no_regression:
+            raise BindingError(
+                "正式集成必须登记回归测试结果（--regression）。\n"
+                "例如：--regression \"full 412/412 pass｜smoke 8/8\"\n"
+                "集成阶段跑的是基线全量回归，而非单包用例——这是三道测试防线的最后一道。\n"
+                "确无回归可跑（纯文档/纯配置包）时加 --allow-no-regression 并说明原因。")
         entry = {
             "role": "integ",
             "no": args.no or next_round_no(rec, "integ"),
@@ -786,6 +858,8 @@ def cmd_integrate(args) -> dict:
             "sha": args.sha or "",
             "tree": args.tree or "",
             "gates": args.gates or "",
+            "tests": regression,
+            "regressionWaived": bool(args.allow_no_regression and not regression),
             "result": "INTEGRATING",
             "note": args.note or "",
         }
@@ -1023,6 +1097,10 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--sha", required=True)
     s.add_argument("--tree", default=None)
     s.add_argument("--gates", default=None)
+    s.add_argument("--tests", default=None,
+                   help="已执行的单元测试证据，如 \"unit 42/42 pass｜tsc 0\"")
+    s.add_argument("--allow-no-test", dest="allow_no_test", action="store_true",
+                   help="豁免单元测试登记（纯文档/配置改动），记入台账审计")
     s.add_argument("--note", default=None)
     s.add_argument("--no", default=None)
     s.add_argument("--session", default=None, help="交出方会话，用于断言与开发会话一致")
@@ -1045,6 +1123,14 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--sha", default=None)
     s.add_argument("--tree", default=None)
     s.add_argument("--gates", default=None)
+    s.add_argument("--modules", default=None,
+                   help="受影响模块清单（逗号分隔），如 \"order,pricing,api-contract\"")
+    s.add_argument("--tests", default=None,
+                   help="实际执行的测试证据，如 \"affected 38/38 pass｜regression 156/156\"")
+    s.add_argument("--allow-no-module", dest="allow_no_module", action="store_true",
+                   help="豁免受影响模块登记（确无下游影响），记入台账")
+    s.add_argument("--allow-no-test", dest="allow_no_test", action="store_true",
+                   help="豁免验收测试登记，记入台账")
     s.add_argument("--note", default=None)
     s.add_argument("--no", default=None)
     s.set_defaults(fn=cmd_verdict)
@@ -1055,6 +1141,11 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--sha", default=None)
     s.add_argument("--tree", default=None)
     s.add_argument("--gates", default=None)
+    s.add_argument("--regression", default=None,
+                   help="基线全量回归结果，如 \"full 412/412 pass｜smoke 8/8\"")
+    s.add_argument("--allow-no-regression", dest="allow_no_regression",
+                   action="store_true",
+                   help="豁免回归登记（纯文档/配置包），记入台账")
     s.add_argument("--note", default=None)
     s.add_argument("--no", default=None)
     s.set_defaults(fn=cmd_integrate)

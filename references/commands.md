@@ -45,12 +45,14 @@ ID 规则：字母数字开头，允许 `.` `_` `-`，最长 64 字符。
 登记开发完成轮次。
 
 ```
-handoff <ID> --sha S [--tree T] [--gates G] [--note N] [--no N] [--session S] [--next X]
+handoff <ID> --sha S --tests T [--tree T] [--gates G] [--allow-no-test] [--note N] [--no N] [--session S] [--next X]
 ```
 
 `--sha` 必填，7-40 位十六进制。非 Git 项目填 `N/A`。
+`--tests` 必填，记录实际执行的单元测试证据，如 `"unit 42/42 pass｜tsc 0"`。缺失时拒绝流转并提示补填。纯文档/配置改动确无测试可跑时加 `--allow-no-test`，该豁免记为 `testWaived: true` 并落入台账。
 `--session` 传入交棒方会话标识；若与登记的开发会话相同则报错（异常路径，通常不必传）。
-`--no` 不填则自动递增。重复同一 `no` 返回 `duplicate_skipped`。
+
+轮次号推断：不传 `--no` 时，若末个 dev 轮次的包仍处于 `DEV_DONE`（说明是重复提交同一交棒），沿用该轮次号 → 返回 `duplicate_skipped`；否则自动递增（返修场景产生 `dev#2`）。传 `--no` 则逐字比对。
 
 ## accept
 
@@ -64,25 +66,40 @@ accept <ID> --session S [--worktree PATH] [--inside-repo] [--no-worktree] [--rep
 验收分支默认 `verify/<ID>-acc`，工作树默认 `<父目录>/<仓库名>-wt/acc/<ID>-acc`，从开发分支切出。
 `--inside-repo` 改为建在仓内 `worktrees/acc/<ID>-acc`，并自动写 exclude。
 
+复用已有验收工作树时，若开发分支存在、验收树干净且验收分支是其祖先，会自动快进并在 `warnings` 中报告。
+
 ## verdict
 
 验收结论。
 
 ```
-verdict <ID> --result PASS|FAIL [--sha S] [--tree T] [--gates G] [--note N] [--no N]
+verdict <ID> --result PASS|FAIL [--modules M] [--tests T]
+            [--allow-no-module] [--allow-no-test] [--sha S] [--tree T] [--gates G] [--note N] [--no N]
 ```
 
 `PASS` → `ACCEPTED`；`FAIL` → `DEV_WIP` 并清空 `commit`（返修后重新 handoff 再填）。
+
+`PASS` 时有两项强制证据：
+
+| 参数 | 要求 | 示例 |
+| --- | --- | --- |
+| `--modules` | 逗号分隔的受影响模块清单，尽量覆盖全部受影响面 | `"order,pricing,api-contract"` |
+| `--tests` | 实际执行的测试证据 | `"affected 38/38 pass｜regression 156/156"` |
+
+缺失任一项即拒绝写入。确无下游影响加 `--allow-no-module`（记 `moduleWaived`），确无测试可跑加 `--allow-no-test`（记 `testWaived`）。
+
+`FAIL` 不做证据要求——打回不以留证为前提。
 
 ## integrate
 
 正式集成。
 
 ```
-integrate <ID> --authorize [--sha S] [--tree T] [--gates G] [--note N] [--no N]
+integrate <ID> --authorize --regression R [--sha S] [--tree T] [--gates G] [--allow-no-regression] [--note N] [--no N]
 ```
 
 `--authorize` 必填，缺失即报错。仅 `ACCEPTED` 状态可用。
+`--regression` 必填，记录基线全量回归结果，如 `"full 412/412 pass｜smoke 8/8"`。这是三道测试防线的最后一道，与单包验收证据不可互相替代。纯文档/配置包加 `--allow-no-regression`（记 `regressionWaived`）。
 
 ## close
 
@@ -107,6 +124,7 @@ round <ID> --role dev|acc|integ [--no N] [--sha S] [--tree T] [--gates G]
 ```
 
 `--status` 直接改状态，不做状态机校验，慎用。
+本命令不设测试证据门禁——它是主流程外的补记通道，用于历史数据回填。正常流转请用 `handoff` / `verdict` / `integrate`。
 
 ## status
 
