@@ -133,8 +133,22 @@ check
 5. 该路径必须已在 `git worktree list` 中注册
 6. 工作树实际所在分支须与记录一致
 7. `ACCEPTED` 及之后须有 `acc` 轮次；`INTEGRATING` 及之后须有 `integ` 轮次
+8. 台账漂移：任务卡/INDEX 与 state 生成结果不一致、文件缺失、存在孤儿卡片
 
-全部通过返回 `ok: true`、`problem_packages: 0`。有问题时 `issues` 为 `{包ID: [问题列表]}`。
+全部通过返回 `ok: true`、`problem_packages: 0`、`ledger_drift: []`。有问题时 `issues` 为 `{包ID: [问题列表]}`，`ledger_drift` 为问题清单，并给出 `hint`。
+
+## ledger
+
+查看或重建开发台账。
+
+```
+ledger [--rebuild]
+```
+
+无参数时返回台账目录、包数、`INDEX.md` 路径、`drift` 清单与 `in_sync` 布尔值。
+加 `--rebuild` 按 `state.json` 重建全部任务卡与 `INDEX.md`，并清理已从 state 移除的孤儿卡片。
+
+台账位于 `<git-common-dir>/pbg/ledger/`，由 `open`/`handoff`/`accept`/`verdict`/`integrate`/`close`/`round` 执行后**自动刷新**，正常流程无需手动调用。
 
 ## export
 

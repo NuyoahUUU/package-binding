@@ -110,7 +110,8 @@ python3 scripts/binding.py close PKG-001 --sha <merge SHA> --reclaim
 | `close <ID> [--sha <SHA>] [--reclaim] [--force]` | 收口至 `INTEGRATED`，可选回收工作树 |
 | `round <ID> --role dev\|acc\|integ [选项]` | 按 `role#no` 幂等补记轮次 |
 | `status [<ID>]` | 查看单包详情或全量概览 |
-| `check` | 校验会话独立性、工作树注册与分支一致性、轮次留痕 |
+| `check` | 校验会话独立性、工作树注册与分支一致性、轮次留痕、台账漂移 |
+| `ledger [--rebuild]` | 查看开发台账同步状态，或按 state 重建 |
 | `export [--out <路径>]` | 导出状态 JSON，便于迁移或台账对接 |
 
 所有命令输出 JSON；成功 `ok: true` 退出码 0，业务失败 `ok: false` 退出码 2，`check` 发现问题退出码 1。
@@ -137,6 +138,22 @@ python3 scripts/binding.py close PKG-001 --sha <merge SHA> --reclaim
 - 写入带跨进程文件锁，多 Agent 并发安全
 
 请勿手工编辑该文件。所有变更走脚本，一致性由 `check` 校验。
+
+## 开发台账（自动维护）
+
+每次状态变更后，脚本自动重建 `.git/pbg/ledger/` 下的 Markdown 台账：
+
+```
+.git/pbg/ledger/
+├── INDEX.md      # 总索引：状态分布 + 全包一览
+└── ORD-101.md    # 单包任务卡：绑定关系 + 轮次表
+```
+
+无需额外命令。台账是 `state.json` 的纯渲染产物，始终反映最新状态，可直接作为交付证据或交接材料。
+
+单包任务卡记录：包 ID、名称、需求、负责人、当前状态、开发/验收分支与会话、两处工作树路径、提交 SHA、创建与更新时间，以及完整轮次表（轮次/角色/时间/提交 SHA/结果/门禁/说明）。
+
+`check` 会检出漂移（手工改动、文件缺失、孤儿卡片）；`ledger --rebuild` 一键修复。
 
 ## 平台与并发
 

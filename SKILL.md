@@ -138,6 +138,28 @@ python3 scripts/binding.py close PKG-001 --sha <merge SHA> --reclaim
 
 不要在 `.git/pbg/state.json` 里手工编辑。所有变更走脚本，`check` 会校验一致性。
 
+### 开发台账（自动维护）
+
+每次状态变更后，脚本自动重建 `<git-common-dir>/pbg/ledger/`：
+
+```
+.git/pbg/ledger/
+├── INDEX.md            # 总索引：状态分布 + 全包一览
+├── ORD-101.md          # 单包任务卡：绑定关系 + 轮次表
+└── ORD-102.md
+```
+
+无需额外命令——`open`、`handoff`、`accept`、`verdict`、`integrate`、`close`、`round` 执行完即刷新。台账是 `state.json` 的**纯渲染产物**，`state.json` 始终是唯一事实来源。
+
+台账同样位于 `.git/` 内，不污染工作区。`check` 会检出漂移（手工改动、文件缺失、孤儿卡片）：
+
+```bash
+python3 scripts/binding.py ledger            # 查看台账位置与是否同步
+python3 scripts/binding.py ledger --rebuild  # 按 state 重建，修复漂移
+```
+
+单包任务卡包含：包 ID、名称、需求、负责人、当前状态、开发/验收分支与会话、两处工作树路径、提交 SHA、创建与更新时间，以及完整轮次表（轮次 / 角色 / 时间 / 提交 SHA / 结果 / 门禁 / 说明）。可直接作为交付证据或交接材料。
+
 ## 校验与排障
 
 ```bash

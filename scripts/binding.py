@@ -5,6 +5,11 @@
 共享状态存放在 <git-common-dir>/pbg/state.json：所有 worktree 共用同一 git 目录，
 因此任一 worktree 的写入对全仓立即可见，且该文件不入版本库。
 
+开发台账（自动维护）：每次状态变更后，脚本自动重建
+<git-common-dir>/pbg/ledger/ 下的 Markdown 台账 —— 每包一张任务卡，
+外加一份总索引 INDEX.md。台账是 state.json 的纯渲染产物，不可手工编辑；
+state.json 始终是唯一事实来源。台账同样位于 .git 内，不污染工作区。
+
 严格三段式生命周期（默认）：
     DEV_DONE  →  ACCEPTING  →  ACCEPTED  →  INTEGRATING  →  INTEGRATED
 开发会话不得自验自合；验收会话必须独立于开发会话；正式集成需二次显式授权。
@@ -19,7 +24,8 @@
     close     集成完成：登记 INTEGRATED，可选回收工作树
     round     通用轮次留痕（dev / acc / integ，role#no 幂等）
     status    查看单包或全量绑定状态
-    check     一致性校验（五元组完整性、会话独立性、工作树真实性）
+    ledger    查看/重建开发台账（确认渲染结果、修正漂移）
+    check     一致性校验（五元组完整性、会话独立性、工作树真实性、台账漂移）
     export    导出为通用 workboard 兼容格式
 """
 
@@ -105,6 +111,163 @@ def state_path(root: Path) -> Path:
     return common_dir(root) / "pbg" / "state.json"
 
 
+def ledger_dir(root: Path) -> Path:
+    return common_dir(root) / "pbg" / "ledger"
+
+
+def atomic_write(path: Path, content: str) -> None:
+    """原子写入：同目录临时文件 + fsync + rename，避免半截文件。"""
+    import tempfile
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=".tmp-", suffix=".md")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(content)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+
+
+LEDGER_BANNER = (
+    "> 本目录由 `binding.py` 自动生成，**请勿手工编辑**。\n"
+    "> 唯一事实来源是 `.git/pbg/state.json`；修改后运行 `binding.py ledger --rebuild` 重建。\n"
+    "<!-- AUTO-GENERATED: package-binding ledger v1 -->"
+)
+
+
+def _md_cell(v) -> str:
+    """把任意值渲染为表格单元格，转义竖线与换行。"""
+    s = "" if v is None else str(v)
+    return s.replace("|", "\\|").replace("\n", " ").strip() or "—"
+
+
+def render_package_card(rec: dict) -> str:
+    """渲染单包任务卡（Markdown）。"""
+    rounds = rec.get("rounds", [])
+    lines = [
+        f"# {rec.get('id', '')} {rec.get('title', '')}",
+        "",
+        LEDGER_BANNER,
+        "",
+        "| 字段 | 值 |",
+        "| --- | --- |",
+        f"| 包 ID | {_md_cell(rec.get('id'))} |",
+        f"| 名称 | {_md_cell(rec.get('title'))} |",
+        f"| 需求 | {_md_cell(rec.get('need'))} |",
+        f"| 负责人 | {_md_cell(rec.get('owner'))} |",
+        f"| 当前状态 | **{_md_cell(rec.get('status'))}** |",
+        f"| 模式 | {_md_cell(rec.get('mode'))} |",
+        f"| 开发分支 | {_md_cell(rec.get('branch'))} |",
+        f"| 开发工作树 | {_md_cell(rec.get('worktree'))} |",
+        f"| 开发会话 | {_md_cell(rec.get('session'))} |",
+        f"| 验收分支 | {_md_cell(rec.get('accBranch'))} |",
+        f"| 验收工作树 | {_md_cell(rec.get('accWorktree'))} |",
+        f"| 验收会话 | {_md_cell(rec.get('accSession'))} |",
+        f"| 提交 SHA | {_md_cell(rec.get('commit'))} |",
+        f"| 创建时间 | {_md_cell(rec.get('createdAt'))} |",
+        f"| 更新时间 | {_md_cell(rec.get('updatedAt'))} |",
+        "",
+        "## 轮次留痕",
+        "",
+    ]
+    if rounds:
+        lines.append("| 轮次 | 角色 | 时间 | 提交 SHA | 结果 | 门禁 | 说明 |")
+        lines.append("| --- | --- | --- | --- | --- | --- | --- |")
+        for r in rounds:
+            lines.append(
+                f"| {_md_cell(r.get('no'))} | {_md_cell(r.get('role'))} | "
+                f"{_md_cell(r.get('at'))} | {_md_cell(r.get('sha'))} | "
+                f"{_md_cell(r.get('result'))} | {_md_cell(r.get('gates'))} | "
+                f"{_md_cell(r.get('note'))} |"
+            )
+    else:
+        lines.append("_尚无轮次留痕。_")
+    return "\n".join(lines) + "\n"
+
+
+def render_index(packages: dict, mode: str) -> str:
+    """渲染总索引（Markdown）。"""
+    rows = []
+    counts: dict[str, int] = {}
+    for pid in sorted(packages):
+        rec = packages[pid]
+        st = rec.get("status", "")
+        counts[st] = counts.get(st, 0) + 1
+        rounds = rec.get("rounds", [])
+        chain = " → ".join(
+            f"{r.get('role')}#{r.get('no')}" for r in rounds) or "—"
+        rows.append(
+            f"| [{_md_cell(pid)}]({pid}.md) | {_md_cell(rec.get('title'))} | "
+            f"{_md_cell(st)} | {_md_cell(rec.get('owner'))} | "
+            f"{_md_cell(rec.get('branch'))} | {_md_cell(rec.get('accSession'))} | "
+            f"{_md_cell(chain)} | {_md_cell(rec.get('updatedAt'))} |"
+        )
+    summary = " · ".join(f"{k} {v}" for k, v in sorted(counts.items())) or "无工作包"
+    head = [
+        "# 开发包台账",
+        "",
+        LEDGER_BANNER,
+        "",
+        f"**模式**：{mode}　**工作包总数**：{len(packages)}",
+        "",
+        f"**状态分布**：{summary}",
+        "",
+        "| 包 ID | 名称 | 状态 | 负责人 | 分支 | 验收会话 | 轮次 | 更新时间 |",
+        "| --- | --- | --- | --- | --- | --- | --- | --- |",
+    ]
+    return "\n".join(head + rows) + "\n"
+
+
+def sync_ledger(root: Path, data: dict) -> list[str]:
+    """按当前 state 重建台账目录，清理已不存在的包卡片。返回写出的文件列表。"""
+    d = ledger_dir(root)
+    d.mkdir(parents=True, exist_ok=True)
+    pkgs = data.get("packages", {})
+    written: list[str] = []
+
+    for pid, rec in pkgs.items():
+        p = d / f"{pid}.md"
+        atomic_write(p, render_package_card(rec))
+        written.append(p.name)
+
+    # 清理已从 state 中移除的孤儿卡片
+    for f in d.glob("*.md"):
+        if f.name != "INDEX.md" and f.stem not in pkgs:
+            f.unlink()
+
+    atomic_write(d / "INDEX.md", render_index(pkgs, data.get("mode", "strict")))
+    written.append("INDEX.md")
+    return written
+
+
+def ledger_drift(root: Path, data: dict) -> list[str]:
+    """检测台账是否与 state 不一致（缺失、内容漂移、孤儿卡片）。"""
+    d = ledger_dir(root)
+    if not d.exists():
+        return []  # 未生成不算漂移，首次写入时自动补齐
+    issues: list[str] = []
+    pkgs = data.get("packages", {})
+    for pid, rec in pkgs.items():
+        p = d / f"{pid}.md"
+        if not p.exists():
+            issues.append(f"{pid}: 任务卡缺失")
+        elif p.read_text(encoding="utf-8").strip() != render_package_card(rec).strip():
+            issues.append(f"{pid}: 任务卡内容与 state 不一致")
+    idx = d / "INDEX.md"
+    if not idx.exists():
+        issues.append("INDEX.md 缺失")
+    elif idx.read_text(encoding="utf-8").strip() != render_index(
+            pkgs, data.get("mode", "strict")).strip():
+        issues.append("INDEX.md 内容与 state 不一致")
+    for f in d.glob("*.md"):
+        if f.name != "INDEX.md" and f.stem not in pkgs:
+            issues.append(f"{f.name}: 孤儿任务卡（state 中已无此包）")
+    return issues
+
+
 def current_branch(cwd=None) -> str:
     return git(["rev-parse", "--abbrev-ref", "HEAD"], cwd=cwd, check=False) or "—"
 
@@ -155,7 +318,8 @@ def load_state(root: Path) -> dict:
     return data
 
 
-def save_state(root: Path, data: dict) -> None:
+def save_state(root: Path, data: dict, sync: bool = True) -> None:
+    """写入 state.json。sync=True 时同步重建台账，保证台账始终反映最新状态。"""
     import datetime
     p = state_path(root)
     p.parent.mkdir(parents=True, exist_ok=True)
@@ -166,6 +330,12 @@ def save_state(root: Path, data: dict) -> None:
         f.flush()
         os.fsync(f.fileno())
     os.replace(tmp, p)
+    if sync:
+        try:
+            sync_ledger(root, data)
+        except OSError as exc:
+            # 台账是派生视图，写失败不应阻断主流程，但要显式告警
+            sys.stderr.write(f"[package-binding] 警告：台账同步失败：{exc}\n")
 
 
 class StateLock:
@@ -778,9 +948,33 @@ def cmd_check(args) -> dict:
         got = _compliance(rec, root)
         if got:
             issues[pid] = got
-    return {"ok": not issues, "repo": str(root), "state": str(state_path(root)),
+    drift = ledger_drift(root, data)
+    return {"ok": not issues and not drift, "repo": str(root),
+            "state": str(state_path(root)), "ledger": str(ledger_dir(root)),
             "packages": len(data["packages"]),
-            "problem_packages": len(issues), "issues": issues}
+            "problem_packages": len(issues), "issues": issues,
+            "ledger_drift": drift,
+            "hint": "台账漂移可运行 binding.py ledger --rebuild 修复" if drift else None}
+
+
+def cmd_ledger(args) -> dict:
+    """查看或重建开发台账。"""
+    root = repo_root(args.repo)
+    data = load_state(root)
+    d = ledger_dir(root)
+    if args.rebuild:
+        written = sync_ledger(root, data)
+        return {"result": "rebuilt", "ledger": str(d),
+                "packages": len(data["packages"]), "files": written}
+    drift = ledger_drift(root, data)
+    if not d.exists():
+        return {"ok": False, "ledger": str(d), "error": "台账尚未生成",
+                "hint": "运行 binding.py ledger --rebuild"}
+    return {"result": "ok", "ledger": str(d),
+            "packages": len(data["packages"]),
+            "index": str(d / "INDEX.md"),
+            "drift": drift,
+            "in_sync": not drift}
 
 
 def cmd_export(args) -> dict:
@@ -891,8 +1085,12 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("id", nargs="?")
     s.set_defaults(fn=cmd_status)
 
-    s = sub.add_parser("check", help="一致性校验")
+    s = sub.add_parser("check", help="一致性校验（含台账漂移）")
     s.set_defaults(fn=cmd_check)
+
+    s = sub.add_parser("ledger", help="查看/重建开发台账")
+    s.add_argument("--rebuild", action="store_true", help="按 state 重建全部台账文件")
+    s.set_defaults(fn=cmd_ledger)
 
     s = sub.add_parser("export", help="导出为 workboard 兼容格式")
     s.add_argument("--out", default=None)
