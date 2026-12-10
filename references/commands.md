@@ -1,0 +1,155 @@
+# 命令参考
+
+所有命令输出 JSON。成功时 `ok: true`，退出码 0；失败时 `ok: false` 并带 `error`，退出码 2。
+
+全局参数：`--repo <路径>`，默认为当前目录（可为任意工作树内）。
+
+## init
+
+初始化绑定仓库，创建 `.git/pbg/state.json`。
+
+```
+init [--mode strict|simple] [--force]
+```
+
+`--force` 覆盖已有状态，**会丢失全部登记**，仅在确认后使用。
+
+## open
+
+建包：登记元数据、创建分支与开发工作树。
+
+```
+open <ID> [--title T] [--need N] [--owner O] [--branch B] [--branch-prefix feat]
+          [--worktree PATH] [--inside-repo] [--base BRANCH] [--session S]
+          [--domain formal|process] [--no-worktree] [--no-start]
+```
+
+| 参数 | 默认 | 说明 |
+| --- | --- | --- |
+| `--branch` | `feat/<ID>` | 开发分支名 |
+| `--branch-prefix` | `feat` | 未指定 `--branch` 时的前缀 |
+| `--worktree` | `<父目录>/<仓库名>-wt/dev/<ID>` | 工作树路径，建在仓外 |
+| `--inside-repo` | 关 | 改为建在仓内 `worktrees/dev/<ID>`，并自动写 `.git/info/exclude` |
+| `--base` | 当前分支 | 从哪切出 |
+| `--session` | `<ID>-dev-<yyyymmdd>` | 开发会话标识 |
+| `--domain` | `formal` | `process` 表示过程治理类包 |
+| `--no-worktree` | 关 | 只登记路径，不执行 `git worktree add` |
+| `--no-start` | 关 | 保持 `待开始`，不自动转 `DEV_WIP` |
+
+ID 规则：字母数字开头，允许 `.` `_` `-`，最长 64 字符。
+
+返回值中 `exclude_added` 列出本次写入 exclude 的规则（仓外布局时为空数组）。
+
+## handoff
+
+登记开发完成轮次。
+
+```
+handoff <ID> --sha S [--tree T] [--gates G] [--note N] [--no N] [--session S] [--next X]
+```
+
+`--sha` 必填，7-40 位十六进制。非 Git 项目填 `N/A`。
+`--session` 传入交棒方会话标识；若与登记的开发会话相同则报错（异常路径，通常不必传）。
+`--no` 不填则自动递增。重复同一 `no` 返回 `duplicate_skipped`。
+
+## accept
+
+登记独立验收会话，并创建验收工作树。
+
+```
+accept <ID> --session S [--worktree PATH] [--inside-repo] [--no-worktree] [--replace]
+```
+
+校验：会话不得等于开发会话；已有验收会话时须 `--replace` 才能更换。
+验收分支默认 `verify/<ID>-acc`，工作树默认 `<父目录>/<仓库名>-wt/acc/<ID>-acc`，从开发分支切出。
+`--inside-repo` 改为建在仓内 `worktrees/acc/<ID>-acc`，并自动写 exclude。
+
+## verdict
+
+验收结论。
+
+```
+verdict <ID> --result PASS|FAIL [--sha S] [--tree T] [--gates G] [--note N] [--no N]
+```
+
+`PASS` → `ACCEPTED`；`FAIL` → `DEV_WIP` 并清空 `commit`（返修后重新 handoff 再填）。
+
+## integrate
+
+正式集成。
+
+```
+integrate <ID> --authorize [--sha S] [--tree T] [--gates G] [--note N] [--no N]
+```
+
+`--authorize` 必填，缺失即报错。仅 `ACCEPTED` 状态可用。
+
+## close
+
+集成收口。
+
+```
+close <ID> [--sha MERGE_SHA] [--tree T] [--gates G] [--no N] [--reclaim] [--force]
+```
+
+`--sha` 为合并提交，会追加一条 `integ#N` 记录并写入 `commit`。
+`--reclaim` 回收开发与验收两个工作树；分支保留。
+工作树有未提交改动时回收失败，会在 `warnings` 中提示，不影响状态推进。
+`--force` 允许从 `ACCEPTED` 跳过 `INTEGRATING` 直接收口（异常路径）。
+
+## round
+
+通用轮次留痕，用于主流程外的补记。
+
+```
+round <ID> --role dev|acc|integ [--no N] [--sha S] [--tree T] [--gates G]
+            [--result R] [--note N] [--status ST]
+```
+
+`--status` 直接改状态，不做状态机校验，慎用。
+
+## status
+
+```
+status [<ID>]
+```
+
+无 ID 时返回全量列表：`id` / `title` / `status` / `branch` / `worktree` / `dev_session` / `acc_session` / `rounds` / `issues`。
+带 ID 时返回完整记录加 `issues` 问题清单。
+
+## check
+
+一致性校验，无参数。
+
+```
+check
+```
+
+检查项：
+1. `branch`、`session` 非空
+2. 需要验收的状态（`ACCEPTING` 及之后）必须有 `accSession`
+3. `accSession` 不得等于 `session`
+4. `worktree` 路径必须存在
+5. 该路径必须已在 `git worktree list` 中注册
+6. 工作树实际所在分支须与记录一致
+7. `ACCEPTED` 及之后须有 `acc` 轮次；`INTEGRATING` 及之后须有 `integ` 轮次
+
+全部通过返回 `ok: true`、`problem_packages: 0`。有问题时 `issues` 为 `{包ID: [问题列表]}`。
+
+## export
+
+导出为兼容结构（通用 workboard 台账格式，便于迁移对接）。
+
+```
+export [--out PATH]
+```
+
+无 `--out` 时直接输出 JSON 到标准输出。
+
+## 退出码
+
+| 码 | 含义 |
+| --- | --- |
+| 0 | 成功 |
+| 1 | `check` 发现问题 |
+| 2 | 业务错误（参数、状态、约束） |
